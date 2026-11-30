@@ -283,10 +283,15 @@ class LocomotionPlanner:
     rank_contact_seam: bool = False,
     contact_launch_axial: bool = False,
     early_steering_handoff: bool = False,
+    low_pace_clips: list[ReferenceClip] | None = None,
+    low_pace_cutoff: float = 0.27,
   ) -> None:
     if not any(clip.mode == "walk" for clip in clips):
       raise ValueError("The reference bank requires at least one walking clip.")
     self.clips = clips
+    self.low_pace_clips = low_pace_clips
+    self.low_pace_cutoff = low_pace_cutoff
+    self.low_pace_active = False
     self.dt = dt
     self.replan_steps = max(1, round(0.10 / dt))
     self.blend_steps = max(3, round(0.16 / dt))
@@ -307,19 +312,8 @@ class LocomotionPlanner:
     self.generated_stop = False
     self.settled_contact_stand = False
     self.committed_steps = self.blend_steps
-    self.clip_direction = (
-      {
-        clip.name: (
-          (1 if clip.lateral_reference_speed > 0 else -1, 0)
-          if clip.lateral_reference_speed is not None
-          else self._direction(clip.twist.mean(dim=0) + clip.mean_tracking_bias)
-        )
-        for clip in clips
-        if clip.mode == "walk"
-      }
-      if directional_selection
-      else {}
-    )
+    self.clip_direction = self._walk_directions(clips)
+    self.low_clip_direction = self._walk_directions(low_pace_clips or [])
     self.preview_length = PREVIEW_STEPS + max(
       self.replan_steps + self.blend_steps + 2, prediction_steps
     )
@@ -363,6 +357,11 @@ class LocomotionPlanner:
     command_rate = command.new_tensor((0.7, 0.6, 1.8))
     self.filtered_command += (command - self.filtered_command).clamp(
       -command_rate * self.dt, command_rate * self.dt
+    )
+    self.low_pace_active = (
+      self.low_pace_clips is not None
+      and 0.025 < float(command[0]) < self.low_pace_cutoff
+      and bool(command[1:].abs().max() < 0.025)
     )
     if self.offset % self.replan_steps:
       return
@@ -677,6 +676,19 @@ class LocomotionPlanner:
       else self.candidate_entries
     )
 
+  def _walk_directions(self, clips: list[ReferenceClip]) -> dict[str, tuple[int, int]]:
+    if not self.directional_selection:
+      return {}
+    return {
+      clip.name: (
+        (1 if clip.lateral_reference_speed > 0 else -1, 0)
+        if clip.lateral_reference_speed is not None
+        else self._direction(clip.twist.mean(dim=0) + clip.mean_tracking_bias)
+      )
+      for clip in clips
+      if clip.mode == "walk"
+    }
+
   def _candidates(
     self,
     mode: Mode,
@@ -696,18 +708,26 @@ class LocomotionPlanner:
     starting = mode == "start" or direct_start
     split_steering = self.steering_split_seam and seam is not None and mode == "walk"
     split = bool(self.start_legs) and (starting or split_steering or split_ingress)
+    library, directions = self.clips, self.clip_direction
+    low_pace = self.low_pace_active and mode in ("start", "walk")
+    if low_pace:
+      assert self.low_pace_clips is not None
+      library, directions = self.low_pace_clips, self.low_clip_direction
+      if mode == "start":
+        split = False
+        start_goal = None
     keep_phase = self.preserve_axial_phase and (
       direction if direction is not None else self._direction(self.filtered_command)
     ) == (0, 0)
     choices = []
-    for clip in self.clips:
+    for clip in library:
       if clip.mode != mode or (periodic_only and not clip.period_steps):
         continue
       if (
         mode == "walk"
         and self.directional_selection
         and direction is not None
-        and self.clip_direction[clip.name] != direction
+        and directions[clip.name] != direction
       ):
         continue
       if mode == "start" and self.restart_from_rest and direction is not None:
@@ -721,7 +741,11 @@ class LocomotionPlanner:
       entries = min(last_entry + 1, clip.period_steps or last_entry + 1)
       indices = torch.arange(entries, device=frames.q.device)
       if mode == "start":
-        horizon = self.start_search_time if self.start_search_time is not None else 0.28
+        horizon = (
+          self.start_search_time
+          if self.start_search_time is not None and not low_pace
+          else 0.28
+        )
         indices = indices[: max(1, round(horizon / self.dt))]
       if mode == "stop":
         indices = indices[: max(1, round(0.80 / self.dt))]

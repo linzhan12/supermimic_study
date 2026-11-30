@@ -219,6 +219,23 @@ def test_outside_foothold_requires_a_persistent_landing_in_the_requested_directi
   assert not planner._outside_foothold(frames, sample, side=0).item()
 
 
+def test_low_pace_bank_is_selected_only_for_low_forward_commands():
+  frames = window(100)
+  twist = torch.zeros(100, 3)
+  slow = ReferenceClip("slow", "walk", frames, twist, torch.zeros(3))
+  regular = ReferenceClip("regular", "walk", frames, twist, torch.zeros(3))
+  planner = LocomotionPlanner(
+    [regular], window(1), 0.02, directional_selection=True, low_pace_clips=[slow]
+  )
+  support = frames.contact[0]
+  planner.update(torch.tensor([0.22, 0.0, 0.0]), support)
+  assert planner.clip is slow
+  for _ in range(10):
+    planner.advance()
+  planner.update(torch.tensor([0.35, 0.0, 0.0]), support)
+  assert planner.clip is regular
+
+
 def test_axial_continuation_is_eligible_during_a_reference_contact_gap():
   old = window(1)
   frames = window(120)

@@ -91,6 +91,8 @@ class Config:
   motion_frames: tuple[int, ...] = ()
   probe_stop_step: int | None = None
   reference_bank: Path | None = None
+  low_pace_bank: Path | None = None
+  low_pace_cutoff: float = 0.27
   planned_only: bool = False
   cases: tuple[str, ...] = ()
   trackability_weight: float = 0.0
@@ -132,6 +134,7 @@ class Config:
   diagonal_heading_lock: bool = False
   axial_heading_lock: bool = False
   axial_heading_on_change: bool = False
+  axial_deceleration_cost: bool = False
   contact_launch_duration: float | None = None
   contact_launch_axial: bool = False
   contact_launch_lean: float = 0.0
@@ -308,6 +311,10 @@ def evaluate(cfg: Config) -> None:
     )
   if cfg.reference_bank is None and (cfg.planned_only or cfg.trackability_weight != 0):
     raise ValueError("Planned evaluation requires --reference-bank.")
+  if cfg.low_pace_bank is not None and (
+    cfg.reference_bank is None or not 0.025 < cfg.low_pace_cutoff < 1.0
+  ):
+    raise ValueError("The low-pace bank needs a main bank and a positive pace cutoff.")
   if cfg.prediction_audit_stride < 0 or (
     cfg.prediction_audit_stride and cfg.reference_bank is None
   ):
@@ -538,6 +545,14 @@ def evaluate(cfg: Config) -> None:
       ]
       if not clips:
         raise ValueError(f"No reference clips under {cfg.reference_bank}.")
+    low_clips = None
+    if cfg.low_pace_bank is not None:
+      low_clips = [
+        ReferenceClip.load(path, tuple(robot.joint_names), cfg.device, dt)
+        for path in sorted(cfg.low_pace_bank.glob("*.npz"))
+      ]
+      if not {"start", "walk"}.issubset({clip.mode for clip in low_clips}):
+        raise ValueError("The low-pace bank needs both start and walking references.")
     dynamics_path = cfg.checkpoint_dir / "world_model.pt"
     if cfg.trackability_weight or cfg.prediction_audit_stride:
       wm.load_bundle(
@@ -692,6 +707,14 @@ def evaluate(cfg: Config) -> None:
       }
       if cfg.prediction_audit_stride:
         summary["planning"]["prediction_audit_stride"] = cfg.prediction_audit_stride
+      if cfg.low_pace_bank is not None:
+        summary["planning"].update(
+          low_pace_bank=str(cfg.low_pace_bank.resolve()),
+          low_pace_cutoff=cfg.low_pace_cutoff,
+          low_pace_clip_sha256={
+            p.name: sha256(p) for p in sorted(cfg.low_pace_bank.glob("*.npz"))
+          },
+        )
       if cfg.fixed_plan_dir is not None:
         summary["planning"]["fixed_plan_dir"] = str(cfg.fixed_plan_dir.resolve())
       if cfg.contact_stop_capture:
@@ -701,6 +724,8 @@ def evaluate(cfg: Config) -> None:
       if cfg.axial_heading_lock:
         summary["planning"]["axial_heading_lock"] = True
         summary["planning"]["axial_heading_on_change"] = cfg.axial_heading_on_change
+      if cfg.axial_deceleration_cost:
+        summary["planning"]["axial_deceleration_cost"] = True
       if cfg.steering_split_seam:
         summary["planning"]["steering_split_seam"] = True
       if cfg.early_steering_handoff:
@@ -775,6 +800,7 @@ def evaluate(cfg: Config) -> None:
         locked_heading = None
         last_axial_target = None
         axial_speed_changed = False
+        axial_speed_reduced = False
         if route == "planned":
           assert feet.data.found is not None
           initial_window = ReferenceWindow(
@@ -808,6 +834,8 @@ def evaluate(cfg: Config) -> None:
             rank_contact_seam=cfg.rank_contact_seam,
             contact_launch_axial=cfg.contact_launch_axial,
             early_steering_handoff=cfg.early_steering_handoff,
+            low_pace_clips=low_clips,
+            low_pace_cutoff=cfg.low_pace_cutoff,
           )
           if math.hypot(*case_summary["initial_velocity"][:2]) > 0.1:
             planner.mode = "walk"
@@ -873,20 +901,24 @@ def evaluate(cfg: Config) -> None:
             assert feet.data.found is not None
             aux = wm.representation.extract_aux_state(obs["full_state"])
             contact = feet.data.found > 0
+            sideways = abs(float(target[1])) > 0.10
+            no_turn = abs(float(target[2])) <= 0.16
+            forward = float(target[0])
+            moving_axial = not sideways and forward > 0.025 and no_turn
+            if moving_axial and (
+              cfg.axial_heading_on_change or cfg.axial_deceleration_cost
+            ):
+              if last_axial_target is None:
+                last_axial_target = forward
+              elif abs(forward - last_axial_target) >= 0.07:
+                axial_speed_changed = True
+                axial_speed_reduced = forward < last_axial_target
+                last_axial_target = forward
+            elif not moving_axial:
+              last_axial_target = None
+              axial_speed_changed = False
+              axial_speed_reduced = False
             if cfg.diagonal_heading_lock or cfg.axial_heading_lock:
-              sideways = abs(float(target[1])) > 0.10
-              no_turn = abs(float(target[2])) <= 0.16
-              forward = float(target[0])
-              moving_axial = not sideways and forward > 0.025 and no_turn
-              if moving_axial and cfg.axial_heading_on_change:
-                if last_axial_target is None:
-                  last_axial_target = forward
-                elif abs(forward - last_axial_target) >= 0.07:
-                  axial_speed_changed = True
-                  last_axial_target = forward
-              elif not moving_axial:
-                last_axial_target = None
-                axial_speed_changed = False
               hold_axial = (
                 cfg.axial_heading_lock
                 and moving_axial
@@ -929,7 +961,9 @@ def evaluate(cfg: Config) -> None:
               steps=cfg.prediction_steps,
               command=target,
               command_weight=0.0
-              if pure_forward and planner.mode == "walk"
+              if pure_forward
+              and planner.mode == "walk"
+              and not (cfg.axial_deceleration_cost and axial_speed_reduced)
               else cfg.command_cost_weight,
               direction_weight=cfg.direction_cost_weight,
               dt=dt,
