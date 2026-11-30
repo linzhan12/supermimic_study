@@ -110,6 +110,7 @@ class Config:
   contact_stop_max_foot_speed: float | None = None
   contact_stop_capture: bool = False
   refresh_contact_stand: bool = False
+  release_support_handoff: bool = False
   start_upper_blend: float | None = None
   directional_selection: bool = False
   direct_steering_start: bool = False
@@ -287,6 +288,8 @@ def evaluate(cfg: Config) -> None:
     )
   if cfg.contact_stop_capture and cfg.contact_stop_duration is None:
     raise ValueError("A capture step requires the contact stop bridge.")
+  if cfg.release_support_handoff and cfg.contact_stop_duration is None:
+    raise ValueError("Release handoff requires the contact stop bridge.")
   if cfg.start_upper_blend is not None and (
     cfg.reference_bank is None or not 0.16 <= cfg.start_upper_blend <= 0.6
   ):
@@ -719,6 +722,8 @@ def evaluate(cfg: Config) -> None:
         summary["planning"]["fixed_plan_dir"] = str(cfg.fixed_plan_dir.resolve())
       if cfg.contact_stop_capture:
         summary["planning"]["contact_stop_capture"] = True
+      if cfg.release_support_handoff:
+        summary["planning"]["release_support_handoff"] = True
       if cfg.diagonal_heading_lock:
         summary["planning"]["diagonal_heading_lock"] = True
       if cfg.axial_heading_lock:
@@ -829,6 +834,7 @@ def evaluate(cfg: Config) -> None:
             restart_from_rest=cfg.restart_from_rest,
             axial_cycle_ranking=cfg.axial_cycle_ranking,
             refresh_contact_stand=cfg.refresh_contact_stand,
+            release_support_handoff=cfg.release_support_handoff,
             steering_split_seam=cfg.steering_split_seam,
             preserve_axial_phase=cfg.preserve_axial_phase,
             rank_contact_seam=cfg.rank_contact_seam,
@@ -1034,7 +1040,7 @@ def evaluate(cfg: Config) -> None:
                 data.root_link_lin_vel_w,
                 data.root_link_ang_vel_w,
               )[0]
-              if cfg.restart_from_rest or ingress_here
+              if cfg.restart_from_rest or ingress_here or cfg.release_support_handoff
               else None
             )
             ingress_anchor = None

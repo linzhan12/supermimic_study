@@ -278,6 +278,40 @@ def test_recovery_waits_for_two_measured_support_feet_and_finishes_its_plan():
   assert not planner.preview().qd.any()
 
 
+def test_release_handoff_requires_slow_measured_double_support():
+  initial = window(1)
+  frames = window(120)
+  command = torch.zeros(3)
+  twists = command.expand(120, -1)
+  walk = ReferenceClip("walk", "walk", frames, twists, command)
+  stop = ReferenceClip("stop", "stop", frames, twists, command)
+  planner = LocomotionPlanner([walk, stop], initial, 0.02, release_support_handoff=True)
+  planner.mode = "walk"
+  both = torch.tensor([True, True])
+  planner.update(command, both)
+  assert planner.clip is stop
+
+  settle = window(21)
+  for _ in range(15):
+    planner.advance()
+  planner.update(
+    command,
+    torch.tensor([True, False]),
+    observed_twist=command,
+    stop_fallback=lambda: settle,
+  )
+  planner.update(
+    command,
+    both,
+    observed_twist=torch.tensor([0.13, 0.0, 0.0]),
+    stop_fallback=lambda: settle,
+  )
+  assert planner.clip is stop
+  planner.update(command, both, observed_twist=command, stop_fallback=lambda: settle)
+  assert planner.clip is None
+  assert planner.plan is settle
+
+
 def test_capture_stop_projects_a_measured_support_foot_and_lands_the_other():
   model = mujoco.MjModel.from_xml_path(str(G1_XML))
   root = torch.arange(7)

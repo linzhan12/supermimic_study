@@ -278,6 +278,7 @@ class LocomotionPlanner:
     restart_from_rest: bool = False,
     axial_cycle_ranking: bool = False,
     refresh_contact_stand: bool = False,
+    release_support_handoff: bool = False,
     steering_split_seam: bool = False,
     preserve_axial_phase: bool = False,
     rank_contact_seam: bool = False,
@@ -304,6 +305,7 @@ class LocomotionPlanner:
     self.restart_from_rest = restart_from_rest
     self.axial_cycle_ranking = axial_cycle_ranking
     self.refresh_contact_stand = refresh_contact_stand
+    self.release_support_handoff = release_support_handoff
     self.steering_split_seam = steering_split_seam
     self.preserve_axial_phase = preserve_axial_phase
     self.rank_contact_seam = rank_contact_seam
@@ -424,6 +426,21 @@ class LocomotionPlanner:
         return
     if active is not None and self.offset < self.committed_steps:
       return
+    if (
+      self.release_support_handoff
+      and not moving
+      and active is not None
+      and active.mode == "stop"
+      and self.offset * self.dt >= 0.24
+      and observed_twist is not None
+      and bool(observed_contact.all())
+      and float(observed_twist[:2].norm()) < 0.12
+      and stop_fallback is not None
+    ):
+      settle = stop_fallback()
+      if settle is not None:
+        self._commit_generated(settle, "stop", direction)
+        return
     if active is None and self.mode == "stop":
       if self.offset < len(self.plan.q) - 1:
         return
