@@ -12,10 +12,11 @@ JOINTS = tuple(
   for side in ("left", "right")
   for joint in ("hip_pitch", "hip_roll", "ankle_pitch", "ankle_roll")
 )
+KNEES = ("left_knee_joint", "right_knee_joint")
 
 
 class ContactTrackingAdapter(nn.Module):
-  """Correct eight lower-body position targets while tracking one dense reference."""
+  """Correct bounded lower-body position targets while tracking a dense reference."""
 
   def __init__(
     self,
@@ -25,19 +26,22 @@ class ContactTrackingAdapter(nn.Module):
     limit_rad: float,
     *,
     preview_displacement: bool = False,
+    include_knees: bool = False,
   ) -> None:
     super().__init__()
     if not 0.0 < limit_rad <= 0.12:
       raise ValueError(
         "The contact adapter needs a positive limit of at most 0.12 rad."
       )
-    indices = torch.tensor([action_names.index(name) for name in JOINTS])
+    self.joint_names = (*JOINTS, *KNEES) if include_knees else JOINTS
+    self.include_knees = include_knees
+    indices = torch.tensor([action_names.index(name) for name in self.joint_names])
     scales = action_scale.flatten()[indices.to(action_scale.device)]
     if not bool(torch.isfinite(scales).all() & (scales.abs() > 1e-6).all()):
       raise ValueError("The adapted joints need finite nonzero action scales.")
     self.register_buffer(
       "joints",
-      torch.tensor([joint_names.index(name) for name in JOINTS]),
+      torch.tensor([joint_names.index(name) for name in self.joint_names]),
       persistent=False,
     )
     self.register_buffer("actions", indices, persistent=False)
@@ -45,9 +49,9 @@ class ContactTrackingAdapter(nn.Module):
     self.limit_rad = limit_rad
     self.preview_displacement = preview_displacement
     self.head = nn.Sequential(
-      nn.Linear(13 + 2 * len(JOINTS) + 4 * preview_displacement, 48),
+      nn.Linear(13 + 2 * len(self.joint_names) + 4 * preview_displacement, 48),
       nn.Tanh(),
-      nn.Linear(48, len(JOINTS)),
+      nn.Linear(48, len(self.joint_names)),
     )
     nn.init.zeros_(self.head[-1].weight)
     nn.init.zeros_(self.head[-1].bias)

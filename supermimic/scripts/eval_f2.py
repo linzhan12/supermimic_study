@@ -564,6 +564,7 @@ def evaluate(cfg: Config) -> None:
         wm.dynamics.action_scale,
         trained["limit_rad"],
         preview_displacement=trained.get("preview_displacement", False),
+        include_knees=trained.get("include_knees", False),
       ).to(cfg.device)
       adapter.load_state_dict(trained["adapter"])
       adapter.eval()
@@ -732,6 +733,8 @@ def evaluate(cfg: Config) -> None:
           adapter_steering_only=cfg.adapter_steering_only,
           adapter_probe_phases=cfg.adapter_probe_phases,
         )
+        if adapter.include_knees:
+          summary["planning"]["adapter_joint_names"] = adapter.joint_names
     for case, (frame, schedule) in scenarios.items():
       initial = None
       case_summary = {"reference_frame": frame, "routes": {}}

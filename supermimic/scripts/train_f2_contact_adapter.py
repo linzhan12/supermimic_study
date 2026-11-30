@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import asdict, dataclass
+from math import isfinite
 from pathlib import Path
 
 import torch
@@ -45,6 +46,8 @@ class Config:
   steering_only: bool = False
   include_replans: bool = False
   preview_displacement: bool = False
+  include_knees: bool = False
+  swing_weight: float = 0.0
 
 
 def collect(paths: tuple[Path, ...], dt: float, cfg: Config) -> dict:
@@ -86,7 +89,7 @@ def collect(paths: tuple[Path, ...], dt: float, cfg: Config) -> dict:
         steps
       ],
     )
-    for k in ("q", "qd", "p", "quat", "contact"):
+    for k in ("q", "qd", "p", "quat", "contact", "feet"):
       block[f"ref_{k}"] = data["windows"][k][samples, : PREVIEW_STEPS + horizon - 1]
     for k, value in block.items():
       blocks.setdefault(k, []).append(value)
@@ -129,6 +132,21 @@ def foot_kinematics(env, device: str):
   return fk, offsets
 
 
+def swing_clearance_loss(
+  feet: torch.Tensor,
+  target: torch.Tensor,
+  support: torch.Tensor,
+  next_support: torch.Tensor,
+) -> torch.Tensor:
+  """Penalize losing reference swing clearance relative to the other foot."""
+  planned_height = target[..., 2] - target.flip((1,))[..., 2]
+  achieved_height = feet[..., 2] - feet.flip((1,))[..., 2]
+  stationary = support & next_support
+  swing = (~support & ~next_support) & stationary.flip((1,)) & (planned_height > 0.016)
+  shortfall = ((planned_height - 0.008 - achieved_height) / 0.035).clamp_min(0.0)
+  return (shortfall.square() * swing).sum() / swing.sum().clamp_min(1)
+
+
 def objective(batch, wm, actor, adapter, feet, offsets, cfg: Config, gain: float):
   state, aux, history = batch["state"], batch["aux"], batch["history"]
   command, context = batch["command"], batch["context"]
@@ -136,7 +154,7 @@ def objective(batch, wm, actor, adapter, feet, offsets, cfg: Config, gain: float
   ref_p, ref_quat, contacts = batch["ref_p"], batch["ref_quat"], batch["ref_contact"]
   dt = wm.representation.dt
   origin = aux
-  stance_loss = pose_loss = smoothness = state.new_zeros(())
+  stance_loss = pose_loss = smoothness = clearance = state.new_zeros(())
   previous = state.new_zeros((len(state), len(adapter.joints)))
   fk, site_offsets = feet
   for step in range(cfg.horizon):
@@ -173,7 +191,7 @@ def objective(batch, wm, actor, adapter, feet, offsets, cfg: Config, gain: float
     aux, state = wm.dynamics(state, action, aux, context)
     z, _, v, w, q, qd = decompose_rep_state(state)
     rot = aux[:, 3:]
-    _, quat, lin, ang = fk(
+    pos, quat, lin, ang = fk(
       aux[:, :3],
       rot,
       q,
@@ -187,6 +205,9 @@ def objective(batch, wm, actor, adapter, feet, offsets, cfg: Config, gain: float
     stance_loss = (
       stance_loss
       + (((speed - 0.20).clamp_min(0.0) / 0.25).square() * stationary).mean()
+    )
+    clearance = clearance + swing_clearance_loss(
+      pos + lever, batch["ref_feet"][:, step + 1], supported, contacts[:, step + 1]
     )
     pose_loss = pose_loss + ((q - ref_q[:, step + 1]) / 0.25).square().mean()
     pose_loss = (
@@ -216,6 +237,7 @@ def objective(batch, wm, actor, adapter, feet, offsets, cfg: Config, gain: float
       pose_loss / cfg.horizon,
       stance_loss / cfg.horizon,
       smoothness / cfg.horizon,
+      clearance / cfg.horizon,
     )
   )
 
@@ -226,6 +248,8 @@ def main(cfg: Config) -> None:
     or cfg.steps < 1
     or cfg.batch < 1
     or cfg.command_weight < 0
+    or not isfinite(cfg.swing_weight)
+    or cfg.swing_weight < 0
   ):
     raise ValueError("Choose a horizon of 1–20 and positive iteration/batch counts.")
   if set(p.resolve() for p in cfg.train) & set(p.resolve() for p in cfg.validation):
@@ -263,13 +287,16 @@ def main(cfg: Config) -> None:
       wm.dynamics.action_scale,
       cfg.limit_rad,
       preview_displacement=cfg.preview_displacement,
+      include_knees=cfg.include_knees,
     ).to(cfg.device)
     fit = collect(cfg.train, sim.step_dt, cfg)
     validate = collect(cfg.validation, sim.step_dt, cfg) if cfg.validation else None
     feet = foot_kinematics(sim, cfg.device)
     offsets = GOAL_FRAME_STRIDE * torch.arange(NUM_GOAL_FRAMES, device=cfg.device)
     optimizer = torch.optim.AdamW(adapter.parameters(), lr=cfg.learning_rate)
-    weights = torch.tensor((cfg.command_weight, 0.7, 0.35, 1.0), device=cfg.device)
+    weights = torch.tensor(
+      (cfg.command_weight, 0.7, 0.35, 1.0, cfg.swing_weight), device=cfg.device
+    )
     cfg.output_dir.mkdir(parents=True, exist_ok=False)
 
     def sample(data, index):
@@ -312,6 +339,7 @@ def main(cfg: Config) -> None:
         "world_model_sha256": sha256(model_path),
         "limit_rad": cfg.limit_rad,
         "preview_displacement": adapter.preview_displacement,
+        "include_knees": adapter.include_knees,
         "dt": sim.step_dt,
       },
       cfg.output_dir / "contact_adapter.pt",
@@ -322,7 +350,13 @@ def main(cfg: Config) -> None:
           "config": asdict(cfg),
           "train_groups": fit["groups"],
           "validation_groups": validate["groups"] if validate else {},
-          "terms": ["command", "pose", "support_slip", "regularization"],
+          "terms": [
+            "command",
+            "pose",
+            "support_slip",
+            "regularization",
+            "swing_clearance",
+          ],
           "losses": records,
         },
         indent=2,
