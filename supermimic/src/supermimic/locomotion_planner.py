@@ -358,6 +358,7 @@ class LocomotionPlanner:
     cycle_ingress_anchor: ReferenceWindow | None = None,
     rank_cycle_ingress: bool = True,
     split_cycle_ingress: bool = False,
+    outside_cycle_ingress: bool = False,
   ) -> None:
     command_rate = command.new_tensor((0.7, 0.6, 1.8))
     self.filtered_command += (command - self.filtered_command).clamp(
@@ -394,15 +395,23 @@ class LocomotionPlanner:
         or (self.mode == "start" and self.offset >= self.blend_steps)
       )
     ):
-      entries = self._candidates(
-        "walk",
-        cycle_ingress_anchor.contact[0],
-        direction,
-        start_goal=command,
-        seam=cycle_ingress_anchor,
-        periodic_only=True,
-        split_ingress=split_cycle_ingress,
+      support = cycle_ingress_anchor.contact[0]
+      outside = (
+        int(direction[0] < 0) if outside_cycle_ingress and support.all() else None
       )
+      for first_swing in (outside, None) if outside is not None else (None,):
+        entries = self._candidates(
+          "walk",
+          support,
+          direction,
+          start_goal=command,
+          seam=cycle_ingress_anchor,
+          periodic_only=True,
+          split_ingress=split_cycle_ingress,
+          first_swing=first_swing,
+        )
+        if entries:
+          break
       if entries:
         self._select(
           entries,
@@ -679,6 +688,7 @@ class LocomotionPlanner:
     seam: ReferenceWindow | None = None,
     periodic_only: bool = False,
     split_ingress: bool = False,
+    first_swing: int | None = None,
   ) -> list[_Candidate]:
     old = self.plan.hold_after(self.offset, 1) if seam is None else seam
     old_support = old.contact[0] if old.contact[0].any() else observed_contact
@@ -778,7 +788,12 @@ class LocomotionPlanner:
         score = score.masked_fill(~compatible, torch.inf)
       if clip is self.clip:
         score = score - 0.20 * (indices == continued)
-      for _ in range(self._entry_count(mode, direction)):
+      entry_count = self._entry_count(mode, direction)
+      if first_swing is not None:
+        valid = self._outside_foothold(clip.frames, indices, first_swing)
+        score = score.masked_fill(~valid, torch.inf)
+        entry_count = max(entry_count, 3)
+      for _ in range(entry_count):
         index = int(score.argmin())
         if not torch.isfinite(score[index]):
           break
@@ -796,6 +811,31 @@ class LocomotionPlanner:
           (indices - indices[index]).abs() < self.replan_steps, torch.inf
         )
     return choices
+
+  def _outside_foothold(
+    self, frames: ReferenceWindow, indices: torch.Tensor, side: int
+  ) -> torch.Tensor:
+    clock = torch.arange(PREVIEW_STEPS, device=indices.device)
+    sample = indices[:, None] + clock
+    support = frames.contact[sample]
+    single = ~support & support.flip((-1,))
+    stable = single.unfold(1, 3, 1).all(-1)
+    swing_clock = clock[: stable.shape[1]]
+    stable &= (swing_clock >= self.blend_steps)[None, :, None]
+    takeoff = torch.where(stable, swing_clock[None, :, None], PREVIEW_STEPS).amin(1)
+    first = takeoff[:, side]
+    ready = (first < takeoff[:, 1 - side]) & (
+      first <= self.blend_steps + round(0.40 / self.dt)
+    )
+    touchdown = support[..., side].unfold(1, 3, 1).all(-1)
+    landed = touchdown & (swing_clock[None, :] >= first[:, None] + 3)
+    landing = torch.where(landed, swing_clock[None, :], PREVIEW_STEPS).amin(1)
+    footfall = frames.feet[indices + landing.clamp(max=PREVIEW_STEPS - 1)]
+    orient = yaw_quat(frames.quat[indices])
+    travel = quat_apply_inverse(orient, footfall[:, side] - frames.feet[indices, side])
+    width = quat_apply_inverse(orient, footfall[:, 0] - footfall[:, 1])[:, 1]
+    signed_y = (1 - 2 * side) * travel[:, 1]
+    return ready & (landing < PREVIEW_STEPS) & (signed_y >= 0.025) & (width >= 0.08)
 
   @staticmethod
   def _local_feet(

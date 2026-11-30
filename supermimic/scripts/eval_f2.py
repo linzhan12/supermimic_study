@@ -122,6 +122,7 @@ class Config:
   steering_cycle_ingress: Literal["off", "ranked", "kinematic"] = "off"
   steering_ingress_phases: tuple[str, ...] = ()
   split_cycle_ingress: bool = False
+  outside_cycle_ingress: bool = False
   project_contact_seam: bool = False
   rank_contact_seam: bool = False
   start_search_time: float | None = None
@@ -397,6 +398,8 @@ def evaluate(cfg: Config) -> None:
     raise ValueError("Ranked cycle ingress needs world-model ranking.")
   if cfg.steering_ingress_phases and cfg.steering_cycle_ingress == "off":
     raise ValueError("Cycle ingress phases need measured cycle ingress.")
+  if cfg.outside_cycle_ingress and cfg.steering_cycle_ingress == "off":
+    raise ValueError("Outside-foot ingress needs measured cycle ingress.")
   if cfg.split_cycle_ingress and (
     cfg.steering_cycle_ingress == "off" or cfg.start_upper_blend is None
   ):
@@ -706,6 +709,7 @@ def evaluate(cfg: Config) -> None:
           steering_cycle_ingress=cfg.steering_cycle_ingress,
           steering_ingress_phases=cfg.steering_ingress_phases,
           split_cycle_ingress=cfg.split_cycle_ingress,
+          outside_cycle_ingress=cfg.outside_cycle_ingress,
         )
       if cfg.project_contact_seam:
         summary["planning"]["project_contact_seam"] = True
@@ -1020,6 +1024,7 @@ def evaluate(cfg: Config) -> None:
                 cycle_ingress_anchor=ingress_anchor,
                 rank_cycle_ingress=cfg.steering_cycle_ingress == "ranked",
                 split_cycle_ingress=cfg.split_cycle_ingress,
+                outside_cycle_ingress=cfg.outside_cycle_ingress,
               )
             else:
               planner.plan = ReferenceWindow(

@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import mujoco
 import torch
 from mjlab.asset_zoo.robots.unitree_g1.g1_constants import G1_XML
@@ -200,6 +202,21 @@ def test_cycle_ingress_can_blend_legs_before_a_larger_upper_body_change():
   position = planner.plan.q[planner.blend_steps]
   torch.testing.assert_close(position[:12], motion.q[0, :12])
   assert bool((position[12:] < motion.q[0, 12:]).all())
+
+
+def test_outside_foothold_requires_a_persistent_landing_in_the_requested_direction():
+  frames = window(90)
+  frames.contact[12:28, 0] = False
+  feet = frames.feet.clone()
+  feet[28:, 0, 1] += 0.04
+  frames = replace(frames, feet=feet)
+  walk = ReferenceClip("left", "walk", frames, torch.zeros(90, 3), torch.zeros(3), 45)
+  planner = LocomotionPlanner([walk], window(1), 0.02)
+  sample = torch.tensor([0])
+  assert planner._outside_foothold(frames, sample, side=0).item()
+  assert not planner._outside_foothold(frames, sample, side=1).item()
+  feet[28:, 0, 1] -= 0.12
+  assert not planner._outside_foothold(frames, sample, side=0).item()
 
 
 def test_axial_continuation_is_eligible_during_a_reference_contact_gap():
