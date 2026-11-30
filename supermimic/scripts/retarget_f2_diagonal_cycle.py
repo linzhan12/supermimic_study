@@ -27,7 +27,12 @@ def swing_interval(height: np.ndarray) -> tuple[int, int]:
   return (start + duration) % period, period - duration
 
 
-def retarget(source: Path, lateral_speed: float, pelvis_drop: float) -> dict:
+def retarget(
+  source: Path,
+  lateral_speed: float,
+  pelvis_drop: float,
+  forward_delta: float = 0.0,
+) -> dict:
   model = mujoco.MjModel.from_xml_path(str(G1_XML))
   names = tuple(model.joint(i).name for i in range(1, model.njnt))
   with np.load(source, allow_pickle=False) as data:
@@ -45,18 +50,24 @@ def retarget(source: Path, lateral_speed: float, pelvis_drop: float) -> dict:
   left = rotations.apply((0, 1, 0)).mean(0)
   left[2] = 0.0
   left /= np.linalg.norm(left)
+  forward = np.array((left[1], -left[0], 0.0))
   feet = archive["foot_position_w_m"].astype(float)
   side_shift = lateral_speed * dt * np.arange(len(q))
+  forward_shift = forward_delta * dt * np.arange(len(q))
   goal_root = p + side_shift[:, None] * left
+  goal_root += forward_shift[:, None] * forward
   goal_root[:, 2] -= pelvis_drop
   relative = np.zeros((period, 2))
+  relative_forward = np.zeros_like(relative)
   for side in range(2):
     touchdown, stance = swing_interval(feet[:period, side, 2])
     phase = (np.arange(period) - touchdown) % period
     swing = np.clip((phase - stance) / (period - stance), 0.0, 1.0)
     blend = swing**3 * (10 - 15 * swing + 6 * swing**2)
     # Each anchor is constant until toe-off and advances by one full-cycle step.
-    relative[:, side] = lateral_speed * dt * (-phase + 0.5 * stance + period * blend)
+    shift = -phase + 0.5 * stance + period * blend
+    relative[:, side] = lateral_speed * dt * shift
+    relative_forward[:, side] = forward_delta * dt * shift
   if (
     np.min(
       (feet[:period, 0] - feet[:period, 1]) @ left + relative[:, 0] - relative[:, 1]
@@ -89,6 +100,7 @@ def retarget(source: Path, lateral_speed: float, pelvis_drop: float) -> dict:
     bridge._update(joints, p[i], quat[i])
     orientation = bridge.data.site_xmat[sites.numpy()].reshape(2, 3, 3).copy()
     targets = feet[i] + (relative[i] + side_shift[i])[:, None] * left
+    targets += (relative_forward[i] + forward_shift[i])[:, None] * forward
     if not bridge._project(joints, goal_root[i], quat[i], targets, orientation):
       raise ValueError(f"Foot projection did not converge at source frame {i}.")
     delta[i] = joints - q[i]
@@ -102,13 +114,14 @@ def retarget(source: Path, lateral_speed: float, pelvis_drop: float) -> dict:
     "joint_vel": (archive["joint_vel"] + correction_rate[phase]).astype(np.float32),
     "root_pos_w": goal_root.astype(np.float32),
     "root_quat_w": archive["root_quat_w"],
-    "root_lin_vel_w": (archive["root_lin_vel_w"] + lateral_speed * left).astype(
-      np.float32
-    ),
+    "root_lin_vel_w": (
+      archive["root_lin_vel_w"] + lateral_speed * left + forward_delta * forward
+    ).astype(np.float32),
     "root_ang_vel_w": archive["root_ang_vel_w"],
     "period_steps": period,
     "source": str(source),
     "lateral_reference_speed": lateral_speed,
+    "forward_reference_delta": forward_delta,
     "pelvis_drop_m": pelvis_drop,
   }
 
@@ -119,12 +132,17 @@ def main() -> None:
   parser.add_argument("output", type=Path)
   parser.add_argument("--lateral-speed", type=float, required=True)
   parser.add_argument("--pelvis-drop", type=float, default=0.0)
+  parser.add_argument("--forward-delta", type=float, default=0.0)
   args = parser.parse_args()
   if not 0.0 < abs(args.lateral_speed) <= 0.25:
     parser.error("Choose a finite nonzero side speed of at most 0.25 m/s.")
   if not 0.0 <= args.pelvis_drop <= 0.03:
     parser.error("Choose a pelvis drop between zero and 0.03 m.")
-  motion = retarget(args.source, args.lateral_speed, args.pelvis_drop)
+  if not 0.0 <= args.forward_delta <= 0.15:
+    parser.error("Choose a forward speed increase between zero and 0.15 m/s.")
+  motion = retarget(
+    args.source, args.lateral_speed, args.pelvis_drop, args.forward_delta
+  )
   args.output.parent.mkdir(parents=True, exist_ok=True)
   with args.output.open("xb") as stream:
     np.savez_compressed(stream, **motion)

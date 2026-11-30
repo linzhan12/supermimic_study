@@ -29,7 +29,7 @@ def swing_profile(support: np.ndarray) -> np.ndarray:
   return weight
 
 
-def lift_swing(source: Path, amount: float) -> dict:
+def lift_swing(source: Path, amount: float, foot: str = "both") -> dict:
   with np.load(source, allow_pickle=False) as payload:
     archive = dict(payload)
   model = mujoco.MjModel.from_xml_path(str(G1_XML))
@@ -42,9 +42,10 @@ def lift_swing(source: Path, amount: float) -> dict:
   if not 1 < period < len(q) or not np.isclose(dt, 0.02):
     raise ValueError("Use a repeated 50 Hz G1 walking reference.")
   contacts = archive["foot_contact"][:period]
-  lifts = amount * np.column_stack(
-    [swing_profile(contacts[:, side]) for side in (0, 1)]
-  )
+  lifts = np.zeros((period, 2))
+  for side, name in enumerate(("left", "right")):
+    if foot in ("both", name):
+      lifts[:, side] = amount * swing_profile(contacts[:, side])
   if np.any((lifts > 0.0).all(axis=1)):
     raise ValueError("The two nominated swing intervals overlap.")
   sites = torch.tensor([model.site(f"{side}_foot").id for side in ("left", "right")])
@@ -89,6 +90,7 @@ def lift_swing(source: Path, amount: float) -> dict:
     joint_vel=(archive["joint_vel"] + rate[phase]).astype(np.float32),
     foot_position_w_m=feet,
     swing_lift_m=np.asarray(amount),
+    swing_lift_foot=np.asarray(foot),
     swing_lift_source=np.asarray(str(source)),
   )
   return archive
@@ -99,10 +101,11 @@ def main() -> None:
   parser.add_argument("source", type=Path)
   parser.add_argument("output", type=Path)
   parser.add_argument("--lift-m", type=float, required=True)
+  parser.add_argument("--foot", choices=("both", "left", "right"), default="both")
   args = parser.parse_args()
   if not 0.0 < args.lift_m <= 0.05:
     parser.error("Choose an extra swing lift between zero and 0.05 m.")
-  motion = lift_swing(args.source, args.lift_m)
+  motion = lift_swing(args.source, args.lift_m, args.foot)
   args.output.parent.mkdir(parents=True, exist_ok=True)
   with args.output.open("xb") as stream:
     np.savez_compressed(stream, **motion)
