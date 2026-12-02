@@ -19,3 +19,16 @@
 走中松杆末半秒实际平动速度由 0.025／0.022 降至 0.007／0.003 m/s。斜走后松杆末半秒为 0.011／0.010 m/s。两初态原三档和连续换速子集均过，站起和走中两条 F1 各自与基线逐字节相同。248 项单元测试通过。
 
 全套旧指标由 11／10 项失败变为 12／11 项。前一次由右转松杆后，接入更方正的低速双支撑，主／留出随后右斜走实测横速却为 +0.068／+0.078 m/s，出现反向。留出左斜走横速 −0.034 m/s 也反向。该方式解决末段实际站稳和主初态躯干子项，启用两次收步后斜走的闭环方向退化。保留独立开关用于接触条件和收步诊断。F2 未通过。
+
+## MuJoCo 原生窗口
+
+在本机图形桌面终端运行。命令从归档读取实验配置、启动同一路线并实时推进 MuJoCo。空格开始和暂停，暂停时右方向键推进一个 20 ms 控制步。鼠标拖动改变视角，滚轮缩放。窗口左上角显示当前阶段、三轴目标与实测速度。按 Esc 结束运行。
+
+```bash
+cd /home/hi/SuperMimic-Official/supermimic
+bash /home/hi/SuperMimic-Official/supermimic/scripts/play_f2_local.sh \
+  outputs/f2-20261130-release-full-main \
+  --contact-adapter outputs/f2-sonic-ingress-adapter-root/contact_adapter.pt
+```
+
+默认打开站立起步联合场景。加 `--case multispeed_profile` 检查连续换速，或加 `--case walk_start` 检查走中接入与收步。X11 没有活动显示器时，脚本使用本地 Xephyr 临时显示，退出后关闭该显示。使用原归档配置重跑的 525 步轨迹与归档逐字节一致。

@@ -83,6 +83,7 @@ class Config:
   device: str = "cpu"
   task_id: str = "SuperMimic-GenCoord-G1"
   record_posture: bool = False
+  native_viewer: bool = False
   steady_forward: bool = False
   extra_forward_speeds: tuple[float, ...] = ()
   multispeed_profile: bool = False
@@ -489,6 +490,7 @@ def evaluate(cfg: Config) -> None:
     raise ValueError("Choose a checkpoint with collected velocity goal statistics.")
 
   sim_env = make_eval_env(cfg, task_id)
+  viewer = None
   try:
     env = RslRlVecEnvWrapper(sim_env)
     wm = build_world_model(runner_cfg, env, cfg.device)
@@ -884,7 +886,15 @@ def evaluate(cfg: Config) -> None:
               rtol=0,
             )
             case_summary["fixed_reference_sha256"] = sha256(tape_path)
+        if cfg.native_viewer:
+          if viewer is None:
+            from f2_live_viewer import F2LiveViewer
+
+            viewer = F2LiveViewer(sim_env.sim, dt, int(robot.indexing.body_ids[0]))
+          viewer.show(f"{case} / {route} / initial state")
         for step, (phase, scripted_target) in enumerate(schedule):
+          if viewer is not None and not viewer.wait_for_step():
+            return
           ref_frame = int(motion_cmd.time_steps[0])
           if route in ("scripted_velocity", "planned"):
             target = scripted_target
@@ -1129,6 +1139,12 @@ def evaluate(cfg: Config) -> None:
           actual = heading_twist(
             data.root_link_quat_w, data.root_link_lin_vel_w, data.root_link_ang_vel_w
           )
+          if viewer is not None:
+            viewer.show(
+              f"{case} / {route} / {phase} / {(step + 1) * dt:.2f} s",
+              ", ".join(f"{value:+.2f}" for value in target.tolist()),
+              ", ".join(f"{value:+.2f}" for value in actual[0].tolist()),
+            )
           reasons = [
             name
             for name in sim_env.termination_manager.active_terms
@@ -1222,7 +1238,11 @@ def evaluate(cfg: Config) -> None:
     (cfg.output_dir / "summary.json").write_text(
       json.dumps(summary, indent=2, allow_nan=False) + "\n"
     )
+    if viewer is not None:
+      viewer.wait_until_closed()
   finally:
+    if viewer is not None:
+      viewer.close()
     sim_env.close()
 
 
