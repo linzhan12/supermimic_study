@@ -14,6 +14,11 @@ def main() -> None:
   parser.add_argument("result_dir", type=Path)
   parser.add_argument("--case", default="stand_start")
   parser.add_argument("--contact-adapter", type=Path)
+  parser.add_argument(
+    "--interactive",
+    action="store_true",
+    help="Control forward speed in the viewer instead of using the case commands.",
+  )
   args = parser.parse_args()
   summary = json.loads((args.result_dir / "summary.json").read_text())
   case = summary["cases"].get(args.case)
@@ -58,6 +63,8 @@ def main() -> None:
         cases=(args.case,),
         planned_only=True,
         native_viewer=True,
+        manual_speed=args.interactive,
+        record_posture=args.case.startswith("steady_forward") and not args.interactive,
         contact_adapter=args.contact_adapter,
         **options,
       )

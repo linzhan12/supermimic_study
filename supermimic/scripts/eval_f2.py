@@ -7,6 +7,7 @@ import json
 import math
 from dataclasses import asdict, dataclass, replace
 from functools import partial
+from itertools import repeat
 from pathlib import Path
 from typing import Literal
 
@@ -84,6 +85,7 @@ class Config:
   task_id: str = "SuperMimic-GenCoord-G1"
   record_posture: bool = False
   native_viewer: bool = False
+  manual_speed: bool = False
   steady_forward: bool = False
   extra_forward_speeds: tuple[float, ...] = ()
   multispeed_profile: bool = False
@@ -271,6 +273,13 @@ def make_eval_env(cfg: Config, task_id: str) -> ManagerBasedRlEnv:
 
 @torch.no_grad()
 def evaluate(cfg: Config) -> None:
+  if cfg.manual_speed and (
+    not cfg.native_viewer
+    or not cfg.planned_only
+    or cfg.fixed_plan_dir is not None
+    or cfg.prediction_audit_stride
+  ):
+    raise ValueError("Manual speed requires a live planned viewer without an audit.")
   if cfg.seed < 0:
     raise ValueError("Use a nonnegative seed for paired replay.")
   if cfg.contact_stop_duration is not None and (
@@ -303,7 +312,11 @@ def evaluate(cfg: Config) -> None:
     raise ValueError(
       "Direct steering starts require directional selection and a split start seam."
     )
-  if (cfg.steady_forward or cfg.extra_forward_speeds) and not cfg.record_posture:
+  if (
+    (cfg.steady_forward or cfg.extra_forward_speeds)
+    and not cfg.record_posture
+    and not cfg.manual_speed
+  ):
     raise ValueError("The steady forward test requires --record-posture True.")
   if cfg.motion_frames and not cfg.motion_only:
     raise ValueError("--motion-frames requires --motion-only.")
@@ -891,10 +904,18 @@ def evaluate(cfg: Config) -> None:
             from f2_live_viewer import F2LiveViewer
 
             viewer = F2LiveViewer(sim_env.sim, dt, int(robot.indexing.body_ids[0]))
+            if cfg.manual_speed:
+              viewer.speed_limit = float(hi[0])
           viewer.show(f"{case} / {route} / initial state")
-        for step, (phase, scripted_target) in enumerate(schedule):
+        commands = (
+          repeat(("manual", ref_raw.new_zeros(3))) if cfg.manual_speed else schedule
+        )
+        for step, (phase, scripted_target) in enumerate(commands):
           if viewer is not None and not viewer.wait_for_step():
             return
+          if cfg.manual_speed:
+            assert viewer is not None
+            scripted_target[0] = viewer.forward_speed
           ref_frame = int(motion_cmd.time_steps[0])
           if route in ("scripted_velocity", "planned"):
             target = scripted_target
@@ -1117,6 +1138,9 @@ def evaluate(cfg: Config) -> None:
             )
           if audit is not None:
             before_aux = aux.clone()
+          if cfg.manual_speed and ref_frame == motion_cmd.motion.time_step_total - 1:
+            # Keep the background motion clock in bounds without teleporting the robot.
+            motion_cmd.set_time_steps(env_ids, motion_cmd.time_steps[env_ids] - 1)
           obs, reward, terminated, truncated, _ = sim_env.step(action)
           if audit is not None and not (terminated | truncated)[0].item():
             assert planner is not None
@@ -1145,6 +1169,17 @@ def evaluate(cfg: Config) -> None:
               ", ".join(f"{value:+.2f}" for value in target.tolist()),
               ", ".join(f"{value:+.2f}" for value in actual[0].tolist()),
             )
+          if cfg.manual_speed:
+            assert planner is not None and viewer is not None
+            if (terminated | truncated)[0].item():
+              viewer.show(
+                "Simulation terminated / Esc to exit",
+                measured=", ".join(f"{value:+.2f}" for value in actual[0].tolist()),
+              )
+              viewer.wait_until_closed()
+              return
+            planner.advance()
+            continue
           reasons = [
             name
             for name in sim_env.termination_manager.active_terms
